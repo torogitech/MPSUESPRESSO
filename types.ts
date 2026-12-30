@@ -1,7 +1,10 @@
 
+export type IngredientUnit = 'g' | 'ml';
+
 export interface ProductIngredient {
   name: string;
   grams: number;
+  unit?: IngredientUnit;
   costPerGram?: number;
 }
 
@@ -77,6 +80,7 @@ export enum View {
   POS = 'POS',
   TABLES = 'TABLES',
   INVENTORY = 'INVENTORY',
+  EXPENSES = 'EXPENSES',
   HISTORY = 'HISTORY',
   TRANSACTIONS = 'TRANSACTIONS',
   TOTAL_REVENUE = 'TOTAL_REVENUE',
@@ -116,6 +120,7 @@ export interface Expense {
   createdAt: number;
   ingredientName?: string;
   grams?: number;
+  unit?: IngredientUnit;
   remainingGrams?: number;
   deductedGrams?: number;
   sourceOrderId?: string;

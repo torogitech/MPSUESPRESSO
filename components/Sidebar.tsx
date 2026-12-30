@@ -30,6 +30,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onViewChange, onLogout, 
     { view: View.TABLES, icon: TableIcon, label: 'Table Management', roles: ['admin'] },
     { view: View.TRANSACTIONS, icon: Receipt, label: 'Transactions', roles: ['admin'] },
     { view: View.INVENTORY, icon: Package, label: 'Inventory', roles: ['admin'] },
+    { view: View.EXPENSES, icon: Receipt, label: 'Expenses', roles: ['admin'] },
     { view: View.HISTORY, icon: BarChart3, label: 'Sales Analytics', roles: ['admin'] },
     { view: View.SETTINGS, icon: SettingsIcon, label: 'Settings', roles: ['admin'] },
   ];

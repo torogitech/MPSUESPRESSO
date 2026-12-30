@@ -7,6 +7,7 @@ import Dashboard from './pages/Dashboard';
 import POS from './pages/POS';
 import Tables from './pages/Tables';
 import Inventory, { InventoryLaunchIntent } from './pages/Inventory';
+import Expenses from './pages/Expenses';
 import SalesAnalytics from './pages/SalesAnalytics';
 import Settings from './pages/Settings';
 import ProfileManagement from './pages/ProfileManagement';
@@ -53,7 +54,7 @@ import {
   mapSalesLossFromDb,
 } from './supabase';
 import { formatCurrency } from './utils/formatters';
-import { buildOrderItemQtyMap, isActiveTableOrder } from './utils/salesHelpers';
+import { buildOrderItemQtyMap, isActiveTableOrder, toDateKey } from './utils/salesHelpers';
 import {
   IngredientDeltaInput,
   AUTO_OUT_REASON_PREFIX,
@@ -61,7 +62,10 @@ import {
   buildIngredientExpenseDeductionPlan,
   calculateOrderIngredientsForProduct,
   calculateProducibleStockFromExpenses,
+  formatGrams,
+  getIngredientExpenseSummary,
   getProductIngredientStatus,
+  normalizeIngredientKey,
 } from './utils/ingredientHelpers';
 import {
   ChimeId,
@@ -136,6 +140,7 @@ const areProductsEqual = (a: Product, b: Product): boolean => {
     (item, idx) =>
       item.name === bIng[idx].name &&
       item.grams === bIng[idx].grams &&
+      (item.unit || 'g') === (bIng[idx].unit || 'g') &&
       (item.costPerGram || 0) === (bIng[idx].costPerGram || 0)
   );
 };
@@ -204,6 +209,7 @@ const App: React.FC = () => {
   const [newOrderAlert, setNewOrderAlert] = useState<Order | null>(null);
   const [selectedDailySalesDate, setSelectedDailySalesDate] = useState<string | null>(null);
   const [inventoryLaunchIntent, setInventoryLaunchIntent] = useState<InventoryLaunchIntent | null>(null);
+  const [expensePrefillIngredient, setExpensePrefillIngredient] = useState<string | null>(null);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [inventoryBalances, setInventoryBalances] = useState<InventoryBeginningBalance[]>([]);
   const [salesLosses, setSalesLosses] = useState<SalesLoss[]>([]);
@@ -2327,6 +2333,131 @@ const App: React.FC = () => {
     await updateInventory(nextProducts);
   };
 
+  const handleCalibrateStock = async (payload: {
+    ingredientName: string;
+    rawQuantity: number;
+    inputUnit: 'g' | 'ml' | 'l';
+    amountOverride?: number;
+    notes?: string;
+  }): Promise<{ deductedQty: number; unit: 'g' | 'ml'; amount: number; displayQty: string }> => {
+    if (!currentUserRef.current || currentUserRef.current.role !== 'admin') {
+      throw new Error('Only administrators can record stock calibration.');
+    }
+    const cleanName = payload.ingredientName.trim().slice(0, 80);
+    const rawQty = Number(payload.rawQuantity);
+    if (!cleanName) {
+      throw new Error('Please select or enter an ingredient stock item.');
+    }
+    if (!Number.isFinite(rawQty) || rawQty <= 0) {
+      throw new Error('Please enter a wasted quantity greater than 0.');
+    }
+
+    const targetUnit: 'g' | 'ml' = payload.inputUnit === 'g' ? 'g' : 'ml';
+    const deductQty =
+      payload.inputUnit === 'l'
+        ? Math.round(rawQty * 1000 * 100) / 100
+        : Math.round(rawQty * 100) / 100;
+
+    if (deductQty <= 0) {
+      throw new Error('Please enter a wasted quantity greater than 0.');
+    }
+
+    const pool = getIngredientExpenseSummary(expensesRef.current, cleanName);
+    let costPerUnit = pool && pool.weightedCostPerGram > 0 ? pool.weightedCostPerGram : 0;
+    if (costPerUnit <= 0) {
+      const targetKey = normalizeIngredientKey(cleanName);
+      for (const prod of productsRef.current) {
+        for (const ing of prod.ingredients || []) {
+          if (
+            normalizeIngredientKey(ing.name) === targetKey &&
+            ing.costPerGram &&
+            ing.costPerGram > 0
+          ) {
+            costPerUnit = ing.costPerGram;
+            break;
+          }
+        }
+        if (costPerUnit > 0) break;
+      }
+    }
+
+    const hasOverride =
+      payload.amountOverride !== undefined &&
+      Number.isFinite(Number(payload.amountOverride)) &&
+      Number(payload.amountOverride) > 0;
+    const computedCost = hasOverride
+      ? Math.round(Number(payload.amountOverride) * 100) / 100
+      : costPerUnit > 0
+        ? Math.max(0.01, Math.round(deductQty * costPerUnit * 100) / 100)
+        : 0;
+
+    if (!Number.isFinite(computedCost) || computedCost <= 0) {
+      throw new Error(
+        'Please enter an expense cost greater than ₱0.00 so this calibration can be recorded in Expenses.'
+      );
+    }
+
+    const displayQty =
+      payload.inputUnit === 'l'
+        ? `${Math.round(rawQty * 100) / 100}L (${formatGrams(deductQty, 'ml')})`
+        : formatGrams(deductQty, targetUnit);
+
+    await applyIngredientExpenseDeduction({
+      deltas: [
+        {
+          name: cleanName,
+          gramsDelta: deductQty,
+          ...(targetUnit === 'ml' ? { unit: 'ml' as const } : {}),
+          costPerGram: 0,
+        },
+      ],
+      contextLabel: `Calibration Waste (${cleanName})`,
+    });
+
+    const now = Date.now();
+    const cleanNotes = payload.notes?.trim()
+      ? `Calibration waste: ${payload.notes.trim()}`.slice(0, 300)
+      : `Calibration waste deducted (${displayQty})`;
+
+    const calibrationExpense: Expense = {
+      id: `EXP-CAL-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      title: `Calibration Waste: ${cleanName} (${displayQty})`.slice(0, 120),
+      category: 'Ingredients',
+      amount: computedCost,
+      date: toDateKey(new Date()),
+      notes: cleanNotes,
+      recordedBy: (currentUserRef.current?.username || currentUser?.username || 'Admin').slice(0, 80),
+      createdAt: now,
+      ingredientName: cleanName,
+      ...(targetUnit === 'ml' ? { unit: 'ml' as const } : {}),
+      grams: deductQty,
+      deductedGrams: deductQty,
+      remainingGrams: 0,
+      sourceOrderId: `CALIBRATION-${now}`,
+    };
+
+    await upsertExpensesSafe([calibrationExpense]);
+
+    setExpenses((prev) => {
+      const next = upsertListItem(prev, calibrationExpense, true);
+      expensesRef.current = next;
+      return next;
+    });
+
+    await logAction(
+      'Calibration Recorded',
+      `Deducted ${displayQty} of ${cleanName} as calibration expense (${formatCurrency(computedCost)})`,
+      'inventory'
+    );
+
+    return {
+      deductedQty: deductQty,
+      unit: targetUnit,
+      amount: computedCost,
+      displayQty,
+    };
+  };
+
   // Automatically mark items Not Available when their tracked Expenses ingredients run out (or < 1 serving left),
   // and automatically restore availability when the ingredient is restocked in Record & Track Expenses.
   useEffect(() => {
@@ -2413,6 +2544,7 @@ const App: React.FC = () => {
         ? Math.round(Number(expense.deductedGrams) * 100) / 100
         : undefined;
 
+    const resolvedUnit = expense.unit === 'ml' ? ('ml' as const) : undefined;
     const newExpense: Expense = {
       id: expenseId,
       title: expense.title.trim().slice(0, 120),
@@ -2425,6 +2557,7 @@ const App: React.FC = () => {
         : parsedGrams !== undefined && expense.category === 'Ingredients'
           ? { ingredientName: expense.title.trim().slice(0, 80) }
           : {}),
+      ...(parsedGrams !== undefined && resolvedUnit ? { unit: resolvedUnit } : {}),
       ...(parsedGrams !== undefined ? { grams: parsedGrams } : {}),
       ...(resolvedRemaining !== undefined ? { remainingGrams: resolvedRemaining } : {}),
       ...(resolvedDeducted !== undefined ? { deductedGrams: resolvedDeducted } : {}),
@@ -2440,9 +2573,10 @@ const App: React.FC = () => {
       expensesRef.current = next;
       return next;
     });
+    const unitLabel = resolvedUnit || 'g';
     await logAction(
       'Expense Recorded',
-      `Added expense "${newExpense.title}" (${formatCurrency(newExpense.amount)}${parsedGrams ? `, ${parsedGrams}g` : ''})`,
+      `Added expense "${newExpense.title}" (${formatCurrency(newExpense.amount)}${parsedGrams ? `, ${parsedGrams}${unitLabel}` : ''})`,
       'transaction'
     );
   };
@@ -2942,14 +3076,15 @@ const App: React.FC = () => {
               selectedOrderChime={selectedOrderChime}
               onSelectOrderChime={handleSelectOrderChime}
               onOpenRestockExpenses={(ingredientName) => {
-                setInventoryLaunchIntent({ openExpenses: true, ingredientName });
-                setCurrentView(View.INVENTORY);
+                setExpensePrefillIngredient(ingredientName || null);
+                setCurrentView(View.EXPENSES);
               }}
               onViewUnavailableInventory={() => {
                 setInventoryLaunchIntent({ stockFilter: 'Not Available' });
                 setCurrentView(View.INVENTORY);
               }}
               onMarkLowIngredientItemsUnavailable={handleMarkLowIngredientItemsUnavailable}
+              onCalibrateStock={isAdmin ? handleCalibrateStock : undefined}
             />
           )}
           {currentView === View.POS && (
@@ -3039,11 +3174,25 @@ const App: React.FC = () => {
               products={products}
               onUpdateProducts={updateInventory}
               expenses={expenses}
-              onAddExpense={handleAddExpense}
-              onDeleteExpense={handleDeleteExpense}
+              onOpenExpensesPage={(ingredientName) => {
+                setExpensePrefillIngredient(ingredientName || null);
+                setCurrentView(View.EXPENSES);
+              }}
               onDeductProductIngredients={handleDeductProductIngredients}
               launchIntent={inventoryLaunchIntent}
               onConsumeLaunchIntent={() => setInventoryLaunchIntent(null)}
+            />
+          )}
+          {currentView === View.EXPENSES && isAdmin && (
+            <Expenses
+              products={products}
+              expenses={expenses}
+              onAddExpense={handleAddExpense}
+              onDeleteExpense={handleDeleteExpense}
+              onUpdateProducts={updateInventory}
+              onBackToInventory={() => setCurrentView(View.INVENTORY)}
+              prefillIngredientName={expensePrefillIngredient}
+              onConsumePrefill={() => setExpensePrefillIngredient(null)}
             />
           )}
           {currentView === View.HISTORY && isAdmin && (

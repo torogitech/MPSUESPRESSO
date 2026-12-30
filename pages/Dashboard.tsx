@@ -29,13 +29,18 @@ import {
   Ban,
   ArrowRight,
   Scale,
+  Gauge,
 } from 'lucide-react';
 import { Expense, Order, Product, Table, User } from '../types';
 import { formatCurrency, formatDateTime } from '../utils/formatters';
 import { parseOrderTimestampMs } from '../utils/salesHelpers';
 import {
+  collectKnownIngredientNames,
   formatGrams,
   getAllIngredientPoolAlerts,
+  getIngredientExpenseSummary,
+  getIngredientPreferredUnit,
+  normalizeIngredientKey,
 } from '../utils/ingredientHelpers';
 import {
   ChimeId,
@@ -74,6 +79,13 @@ interface DashboardProps {
   onOpenRestockExpenses?: (ingredientName?: string) => void;
   onViewUnavailableInventory?: () => void;
   onMarkLowIngredientItemsUnavailable?: (productIds: string[]) => Promise<void>;
+  onCalibrateStock?: (payload: {
+    ingredientName: string;
+    rawQuantity: number;
+    inputUnit: 'g' | 'ml' | 'l';
+    amountOverride?: number;
+    notes?: string;
+  }) => Promise<{ deductedQty: number; unit: 'g' | 'ml'; amount: number; displayQty: string }>;
 }
 
 type ChannelFilter = 'all' | 'qr' | 'dine_in' | 'takeout' | 'reservation';
@@ -161,6 +173,7 @@ const Dashboard: React.FC<DashboardProps> = ({
   onOpenRestockExpenses,
   onViewUnavailableInventory,
   onMarkLowIngredientItemsUnavailable,
+  onCalibrateStock,
 }) => {
   const [channelFilter, setChannelFilter] = useState<ChannelFilter>('all');
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
@@ -191,6 +204,18 @@ const Dashboard: React.FC<DashboardProps> = ({
   const [isChimeMenuOpen, setIsChimeMenuOpen] = useState(false);
   const [chimeStatus, setChimeStatus] = useState<'playing' | 'played' | 'blocked' | null>(null);
   const [isMarkingLowUnavailable, setIsMarkingLowUnavailable] = useState(false);
+  const [isCalibrateModalOpen, setIsCalibrateModalOpen] = useState(false);
+  const [calIngredientName, setCalIngredientName] = useState('');
+  const [calIsCustomIngredient, setCalIsCustomIngredient] = useState(false);
+  const [calCustomIngredient, setCalCustomIngredient] = useState('');
+  const [calQuantity, setCalQuantity] = useState('');
+  const [calUnit, setCalUnit] = useState<'g' | 'ml' | 'l'>('g');
+  const [calAmount, setCalAmount] = useState('');
+  const [calAmountTouched, setCalAmountTouched] = useState(false);
+  const [calNotes, setCalNotes] = useState('');
+  const [calError, setCalError] = useState<string | null>(null);
+  const [isSavingCalibration, setIsSavingCalibration] = useState(false);
+  const [calibrationSuccessBanner, setCalibrationSuccessBanner] = useState<string | null>(null);
   const chimeMenuRef = React.useRef<HTMLDivElement | null>(null);
   const chimeFeedbackTimerRef = React.useRef<number | null>(null);
 
@@ -297,6 +322,152 @@ const Dashboard: React.FC<DashboardProps> = ({
       await onMarkLowIngredientItemsUnavailable(unblockedLowProductIds);
     } finally {
       setIsMarkingLowUnavailable(false);
+    }
+  };
+
+  const knownCalIngredients = useMemo(() => {
+    const names = collectKnownIngredientNames(inventory, expenses);
+    return names.map((name) => {
+      const pool = getIngredientExpenseSummary(expenses, name);
+      const preferredUnit = getIngredientPreferredUnit(name, expenses, inventory);
+      return {
+        name,
+        unit: pool?.unit || preferredUnit,
+        remainingGrams: pool ? pool.totalRemainingGrams : null,
+        weightedCostPerGram: pool?.weightedCostPerGram || 0,
+      };
+    });
+  }, [inventory, expenses]);
+
+  const activeCalIngredientName = (
+    calIsCustomIngredient ? calCustomIngredient : calIngredientName
+  ).trim();
+
+  const activeCalPool = useMemo(
+    () =>
+      activeCalIngredientName
+        ? getIngredientExpenseSummary(expenses, activeCalIngredientName)
+        : null,
+    [expenses, activeCalIngredientName]
+  );
+
+  const activeCalUnitCost = useMemo(() => {
+    if (activeCalPool && activeCalPool.weightedCostPerGram > 0) {
+      return activeCalPool.weightedCostPerGram;
+    }
+    if (!activeCalIngredientName) return 0;
+    const key = normalizeIngredientKey(activeCalIngredientName);
+    for (const prod of inventory) {
+      for (const ing of prod.ingredients || []) {
+        if (normalizeIngredientKey(ing.name) === key && ing.costPerGram && ing.costPerGram > 0) {
+          return ing.costPerGram;
+        }
+      }
+    }
+    return 0;
+  }, [activeCalPool, activeCalIngredientName, inventory]);
+
+  const calParsedRawQty = Math.max(0, Number(calQuantity) || 0);
+  const calDeductedQty =
+    calUnit === 'l'
+      ? Math.round(calParsedRawQty * 1000 * 100) / 100
+      : Math.round(calParsedRawQty * 100) / 100;
+  const calTargetUnit: 'g' | 'ml' = calUnit === 'g' ? 'g' : 'ml';
+  const calEstimatedCost =
+    calDeductedQty > 0 && activeCalUnitCost > 0
+      ? Math.max(0.01, Math.round(calDeductedQty * activeCalUnitCost * 100) / 100)
+      : 0;
+
+  React.useEffect(() => {
+    if (!isCalibrateModalOpen || calAmountTouched) return;
+    if (calEstimatedCost > 0) {
+      setCalAmount(calEstimatedCost.toFixed(2));
+    } else {
+      setCalAmount('');
+    }
+  }, [isCalibrateModalOpen, calAmountTouched, calEstimatedCost]);
+
+  const openCalibrateModal = () => {
+    const firstOption = knownCalIngredients[0];
+    const defaultName = firstOption?.name || '';
+    const defaultIsCustom = knownCalIngredients.length === 0;
+    const defaultUnit: 'g' | 'ml' | 'l' =
+      firstOption?.unit === 'ml' ? 'ml' : 'g';
+
+    setCalIngredientName(defaultName);
+    setCalIsCustomIngredient(defaultIsCustom);
+    setCalCustomIngredient('');
+    setCalQuantity('');
+    setCalUnit(defaultUnit);
+    setCalAmount('');
+    setCalAmountTouched(false);
+    setCalNotes('');
+    setCalError(null);
+    setIsCalibrateModalOpen(true);
+  };
+
+  const closeCalibrateModal = () => {
+    if (isSavingCalibration) return;
+    setIsCalibrateModalOpen(false);
+    setCalError(null);
+  };
+
+  const handleSelectCalIngredient = (value: string) => {
+    setCalError(null);
+    setCalAmountTouched(false);
+    if (value === '__custom__') {
+      setCalIsCustomIngredient(true);
+      setCalIngredientName('');
+      return;
+    }
+    setCalIsCustomIngredient(false);
+    setCalIngredientName(value);
+    const preferred = getIngredientPreferredUnit(value, expenses, inventory);
+    setCalUnit(preferred === 'ml' ? 'ml' : 'g');
+  };
+
+  const handleSubmitCalibration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onCalibrateStock || isSavingCalibration) return;
+    setCalError(null);
+
+    if (!activeCalIngredientName) {
+      setCalError('Please select or enter an ingredient stock item.');
+      return;
+    }
+    if (!Number.isFinite(calParsedRawQty) || calParsedRawQty <= 0) {
+      setCalError('Please enter a wasted quantity greater than 0.');
+      return;
+    }
+
+    const parsedOverride = Number(calAmount);
+    if (calAmount.trim() !== '' && (!Number.isFinite(parsedOverride) || parsedOverride <= 0)) {
+      setCalError('Please enter a valid expense cost greater than ₱0.00.');
+      return;
+    }
+
+    if (calAmount.trim() === '' && calEstimatedCost <= 0) {
+      setCalError('No purchase cost history found for this stock item. Please enter the Expense Cost (₱).');
+      return;
+    }
+
+    setIsSavingCalibration(true);
+    try {
+      const result = await onCalibrateStock({
+        ingredientName: activeCalIngredientName,
+        rawQuantity: calParsedRawQty,
+        inputUnit: calUnit,
+        amountOverride: calAmount.trim() !== '' ? parsedOverride : undefined,
+        notes: calNotes.trim() || undefined,
+      });
+      setIsCalibrateModalOpen(false);
+      setCalibrationSuccessBanner(
+        `Calibration recorded: deducted ${result.displayQty} from ${activeCalIngredientName} stock and logged ${formatCurrency(result.amount)} in Expenses.`
+      );
+    } catch (err: any) {
+      setCalError(err?.message || 'Failed to record stock calibration.');
+    } finally {
+      setIsSavingCalibration(false);
     }
   };
 
@@ -956,11 +1127,54 @@ const Dashboard: React.FC<DashboardProps> = ({
             Welcome back, <span className="text-lime-300 font-bold">{user?.username}</span> ({user?.role})
           </p>
         </div>
-        <div className="text-lime-100 text-sm flex items-center bg-white/10 px-4 py-2 rounded-xl border border-white/20 whitespace-nowrap shrink-0 backdrop-blur-sm">
-          <Calendar className="w-4 h-4 mr-2 text-lime-300" />
-          {new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {user?.role === 'admin' && onCalibrateStock && (
+            <button
+              type="button"
+              onClick={openCalibrateModal}
+              className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-sm shadow-sm flex items-center gap-2 transition-colors whitespace-nowrap"
+            >
+              <Gauge className="w-4 h-4 shrink-0" />
+              <span>Calibrate</span>
+            </button>
+          )}
+          <div className="text-lime-100 text-sm flex items-center bg-white/10 px-4 py-2 rounded-xl border border-white/20 whitespace-nowrap shrink-0 backdrop-blur-sm">
+            <Calendar className="w-4 h-4 mr-2 text-lime-300" />
+            {new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}
+          </div>
         </div>
       </div>
+
+      {calibrationSuccessBanner && (
+        <div
+          role="status"
+          className="mb-6 rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-emerald-900 shadow-sm"
+        >
+          <div className="flex items-center gap-2.5 text-sm font-semibold">
+            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+            <span>{calibrationSuccessBanner}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onOpenRestockExpenses && (
+              <button
+                type="button"
+                onClick={() => onOpenRestockExpenses()}
+                className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition-colors whitespace-nowrap"
+              >
+                View in Expenses
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setCalibrationSuccessBanner(null)}
+              className="p-1 rounded-lg text-emerald-700 hover:bg-emerald-100 transition-colors"
+              aria-label="Dismiss calibration notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Overview Notifications: Bought Ingredient Restock Alerts, Unavailable Items & Low Stock */}
       {((user?.role === 'admin' && (lowOrOutIngredientAlerts.length > 0 || criticalStockItems.length > 0)) ||
@@ -1063,8 +1277,8 @@ const Dashboard: React.FC<DashboardProps> = ({
                             </span>
                           </div>
                           <p className="text-xs text-slate-600 tabular-nums">
-                            <strong>{formatGrams(alert.pool.totalRemainingGrams)}</strong> of{' '}
-                            {formatGrams(alert.pool.totalPurchasedGrams)} left
+                            <strong>{formatGrams(alert.pool.totalRemainingGrams, alert.pool.unit)}</strong> of{' '}
+                            {formatGrams(alert.pool.totalPurchasedGrams, alert.pool.unit)} left
                             {alert.servingsLeft !== null && (
                               <span> · ~{alert.servingsLeft} serving{alert.servingsLeft === 1 ? '' : 's'}</span>
                             )}
@@ -2995,6 +3209,237 @@ const Dashboard: React.FC<DashboardProps> = ({
         })()}
 
       <InvoiceModal isOpen={!!receiptOrder} onClose={() => setReceiptOrder(null)} order={receiptOrder} />
+
+      {isCalibrateModalOpen &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 backdrop-blur-sm p-4 animate-fade-in"
+            onClick={closeCalibrateModal}
+          >
+            <div
+              className="bg-white rounded-3xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="bg-gradient-to-r from-[#1b2e07] via-[#2e520d] to-[#0f5132] px-6 py-4 text-white flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-2xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
+                    <Gauge className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-lg font-bold tracking-tight truncate">
+                      Calibrate Stock & Record Expense
+                    </h2>
+                    <p className="text-xs text-lime-100/85">
+                      Deduct wasted grams, milliliters, or liters from stock and log as expense
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeCalibrateModal}
+                  disabled={isSavingCalibration}
+                  className="p-2 rounded-xl text-white/80 hover:text-white hover:bg-white/10 transition-colors disabled:opacity-50"
+                  aria-label="Close calibration modal"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSubmitCalibration} className="p-6 space-y-4">
+                {calError && (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex items-start gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{calError}</span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                    Ingredient / Stock Item
+                  </label>
+                  {knownCalIngredients.length > 0 ? (
+                    <select
+                      value={calIsCustomIngredient ? '__custom__' : calIngredientName}
+                      onChange={(e) => handleSelectCalIngredient(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    >
+                      {knownCalIngredients.map((item) => (
+                        <option key={item.name} value={item.name}>
+                          {item.name}
+                          {item.remainingGrams !== null
+                            ? ` (${formatGrams(item.remainingGrams, item.unit)} left)`
+                            : ' (No expense stock yet)'}
+                        </option>
+                      ))}
+                      <option value="__custom__">+ Enter Other Ingredient...</option>
+                    </select>
+                  ) : null}
+
+                  {(calIsCustomIngredient || knownCalIngredients.length === 0) && (
+                    <input
+                      type="text"
+                      value={calCustomIngredient}
+                      onChange={(e) => {
+                        setCalCustomIngredient(e.target.value);
+                        setCalAmountTouched(false);
+                      }}
+                      placeholder="e.g., Espresso Beans, Fresh Milk, Matcha Powder"
+                      className={`w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 ${
+                        knownCalIngredients.length > 0 ? 'mt-2' : ''
+                      }`}
+                      required
+                    />
+                  )}
+
+                  {activeCalPool && (
+                    <div className="mt-2 rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-600 font-medium">
+                        Current Stock:{' '}
+                        <strong className="text-slate-900">
+                          {formatGrams(activeCalPool.totalRemainingGrams, activeCalPool.unit)}
+                        </strong>
+                      </span>
+                      {calDeductedQty > 0 && (
+                        <span className="text-amber-800 font-semibold">
+                          After Deduction:{' '}
+                          <strong>
+                            {formatGrams(
+                              Math.max(0, activeCalPool.totalRemainingGrams - calDeductedQty),
+                              activeCalPool.unit
+                            )}
+                          </strong>
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                    Wasted Quantity & Unit
+                  </label>
+                  <div className="grid grid-cols-3 gap-2 mb-2.5">
+                    {[
+                      { id: 'g' as const, label: 'Grams (g)' },
+                      { id: 'l' as const, label: 'Liters (L)' },
+                      { id: 'ml' as const, label: 'Milliliters (ml)' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setCalUnit(opt.id);
+                          setCalAmountTouched(false);
+                        }}
+                        className={`py-2 px-3 rounded-xl text-xs font-bold border transition-colors ${
+                          calUnit === opt.id
+                            ? 'bg-emerald-700 text-white border-emerald-700 shadow-sm'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.01"
+                      value={calQuantity}
+                      onChange={(e) => {
+                        setCalQuantity(e.target.value);
+                        setCalAmountTouched(false);
+                      }}
+                      placeholder={
+                        calUnit === 'l'
+                          ? 'Enter wasted liters (e.g. 0.5)'
+                          : calUnit === 'ml'
+                            ? 'Enter wasted milliliters (e.g. 250)'
+                            : 'Enter wasted grams (e.g. 36)'
+                      }
+                      className="w-full px-3.5 py-2.5 pr-16 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                      required
+                    />
+                    <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-500">
+                      {calUnit === 'l' ? 'L' : calTargetUnit}
+                    </span>
+                  </div>
+                  {calUnit === 'l' && calParsedRawQty > 0 && (
+                    <p className="mt-1.5 text-xs text-sky-700 font-semibold">
+                      Converts to {formatGrams(calDeductedQty, 'ml')} deducted from liquid stock (1 L = 1,000 ml).
+                    </p>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                    Expense Cost (₱)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={calAmount}
+                    onChange={(e) => {
+                      setCalAmount(e.target.value);
+                      setCalAmountTouched(true);
+                    }}
+                    placeholder={
+                      activeCalUnitCost > 0
+                        ? 'Auto-calculated from stock unit cost'
+                        : 'Enter wasted stock cost in ₱ (e.g. 45.00)'
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                    required
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {activeCalUnitCost > 0
+                      ? `Auto-estimated at ${formatCurrency(activeCalUnitCost)} per ${activeCalPool?.unit || calTargetUnit} from purchase history. You may adjust if needed.`
+                      : 'Enter the peso cost of the wasted stock to record it in Expenses.'}
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                    Calibration Notes (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={calNotes}
+                    onChange={(e) => setCalNotes(e.target.value)}
+                    placeholder="e.g., Morning espresso grinder dial-in, milk steam test"
+                    maxLength={240}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+
+                <div className="pt-2 flex items-center justify-end gap-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={closeCalibrateModal}
+                    disabled={isSavingCalibration}
+                    className="px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold transition-colors disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingCalibration}
+                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#2e520d] to-[#0f5132] hover:from-[#24420a] hover:to-[#0b3f27] text-white text-sm font-bold shadow-md shadow-emerald-950/15 transition-all disabled:opacity-50 flex items-center gap-2"
+                  >
+                    <Gauge className="w-4 h-4 shrink-0" />
+                    <span>{isSavingCalibration ? 'Recording...' : 'Deduct Stock & Record Expense'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

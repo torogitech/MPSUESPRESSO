@@ -352,7 +352,7 @@ const POS: React.FC<POSProps> = ({
           <div className="bg-gradient-to-r from-[#1b2e07] via-[#2e520d] to-[#0f5132] text-white rounded-2xl px-5 py-4 shadow-md shadow-emerald-950/10 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-5">
             <div>
               <h1 className="text-2xl font-bold text-white tracking-tight">
-                {initialTable ? `Managing Table ${initialTable.number}` : 'Restaurant Menu'}
+                {initialTable ? `Managing Table ${initialTable.number}` : 'Menu'}
               </h1>
               <p className="text-sm text-lime-100/85 mt-0.5">
                 {initialTable ? 'Update items for this table' : 'Select items to add to current order'}

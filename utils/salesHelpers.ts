@@ -1,5 +1,5 @@
 import { CartItem, Expense, Order, SalesLoss } from '../types';
-import { formatDateTime } from './formatters';
+import { formatDateTime, formatTime } from './formatters';
 
 export const EXPENSE_CATEGORIES: Expense['category'][] = [
   'Ingredients',
@@ -156,6 +156,81 @@ export const exportSalesOrdersCsv = (orders: Order[], filename: string) => {
   });
 
   const blob = new Blob([[headers.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  window.URL.revokeObjectURL(url);
+};
+
+const escapeCsvField = (value: string | number | undefined | null): string => {
+  const str = value === undefined || value === null ? '' : String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+};
+
+export const exportExpensesCsv = (expenses: Expense[], filename: string) => {
+  if (expenses.length === 0) return;
+
+  const headers = [
+    'Expense ID',
+    'Date',
+    'Time',
+    'Description',
+    'Category',
+    'Ingredient',
+    'Unit',
+    'Purchased Qty',
+    'Used Qty',
+    'Remaining Qty',
+    'Amount',
+    'Recorded By',
+    'Notes',
+  ];
+
+  const rows = expenses.map((exp) => {
+    const hasQty = typeof exp.grams === 'number' && exp.grams > 0;
+    const unit = hasQty || exp.deductedGrams ? exp.unit || 'g' : '';
+    const purchased = hasQty ? exp.grams : '';
+    const used =
+      typeof exp.deductedGrams === 'number'
+        ? exp.deductedGrams
+        : hasQty
+          ? 0
+          : '';
+    const remaining =
+      typeof exp.remainingGrams === 'number'
+        ? exp.remainingGrams
+        : hasQty
+          ? Math.max(0, (exp.grams || 0) - (exp.deductedGrams || 0))
+          : '';
+    const timeStr = exp.createdAt ? formatTime(exp.createdAt) : '';
+
+    return [
+      exp.id,
+      exp.date,
+      timeStr,
+      exp.title,
+      exp.category,
+      exp.ingredientName || '',
+      unit,
+      purchased,
+      used,
+      remaining,
+      exp.amount.toFixed(2),
+      exp.recordedBy || '',
+      exp.notes || '',
+    ]
+      .map(escapeCsvField)
+      .join(',');
+  });
+
+  const blob = new Blob([[headers.map(escapeCsvField).join(','), ...rows].join('\n')], {
+    type: 'text/csv;charset=utf-8;',
+  });
   const url = window.URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

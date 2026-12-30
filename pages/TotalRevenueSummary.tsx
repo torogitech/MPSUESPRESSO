@@ -27,6 +27,7 @@ import {
   User,
   View,
   Expense,
+  IngredientUnit,
   InventoryBeginningBalance,
   SalesLoss
 } from '../types';
@@ -43,7 +44,11 @@ import {
 } from '../utils/salesHelpers';
 import InvoiceModal from '../components/InvoiceModal';
 import TablePagination from '../components/TablePagination';
-import { formatGrams } from '../utils/ingredientHelpers';
+import {
+  collectKnownIngredientNames,
+  formatGrams,
+  getIngredientExpenseSummary,
+} from '../utils/ingredientHelpers';
 
 interface TotalRevenueSummaryProps {
   orders: Order[];
@@ -95,10 +100,16 @@ const TotalRevenueSummary: React.FC<TotalRevenueSummaryProps> = ({
   const [expenseCategory, setExpenseCategory] = useState<Expense['category']>('Ingredients');
   const [expenseIngredientName, setExpenseIngredientName] = useState('');
   const [expenseGrams, setExpenseGrams] = useState('');
+  const [expenseUnit, setExpenseUnit] = useState<IngredientUnit>('g');
   const [expenseAmount, setExpenseAmount] = useState('');
   const [expenseDate, setExpenseDate] = useState(todayKey);
   const [expenseNotes, setExpenseNotes] = useState('');
   const [isSavingExpense, setIsSavingExpense] = useState(false);
+
+  const knownIngredientNames = useMemo(
+    () => collectKnownIngredientNames(products, expenses),
+    [products, expenses]
+  );
 
   // Beginning balance state keyed by productId
   const [balanceSearch, setBalanceSearch] = useState('');
@@ -408,12 +419,18 @@ const TotalRevenueSummary: React.FC<TotalRevenueSummaryProps> = ({
         ...(expenseNotes.trim() ? { notes: expenseNotes.trim().slice(0, 300) } : {}),
         ...(resolvedIngredientName ? { ingredientName: resolvedIngredientName } : {}),
         ...(normalizedGrams !== undefined
-          ? { grams: normalizedGrams, remainingGrams: normalizedGrams, deductedGrams: 0 }
+          ? {
+              ...(expenseUnit === 'ml' ? { unit: 'ml' as const } : {}),
+              grams: normalizedGrams,
+              remainingGrams: normalizedGrams,
+              deductedGrams: 0,
+            }
           : {})
       });
       setExpenseTitle('');
       setExpenseIngredientName('');
       setExpenseGrams('');
+      setExpenseUnit('g');
       setExpenseAmount('');
       setExpenseNotes('');
       setShowExpenseForm(false);
@@ -987,43 +1004,89 @@ const TotalRevenueSummary: React.FC<TotalRevenueSummaryProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-slate-200/70">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Ingredient Name (for gram deduction)
+                    Ingredient Name (for Stock Deduction)
                   </label>
                   <input
                     type="text"
+                    list="revenue-expense-ingredient-suggestions"
                     maxLength={80}
                     value={expenseIngredientName}
-                    onChange={e => setExpenseIngredientName(e.target.value)}
-                    placeholder="e.g. Espresso"
+                    onChange={e => {
+                      const val = e.target.value;
+                      setExpenseIngredientName(val);
+                      if (val.trim()) {
+                        const matchedPool = getIngredientExpenseSummary(expenses, val);
+                        if (matchedPool) {
+                          setExpenseUnit(matchedPool.unit);
+                        }
+                      }
+                    }}
+                    placeholder="e.g. Espresso, Fresh Milk"
                     className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-primary"
                   />
+                  <datalist id="revenue-expense-ingredient-suggestions">
+                    {knownIngredientNames.map((name) => (
+                      <option key={name} value={name} />
+                    ))}
+                  </datalist>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Quantity in Grams (g)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={expenseGrams}
-                    onChange={e => setExpenseGrams(e.target.value)}
-                    placeholder="e.g. 1000"
-                    className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs tabular-nums focus:outline-none focus:border-primary"
-                  />
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-medium text-slate-600">
+                      Quantity in {expenseUnit === 'ml' ? 'Milliliters (ml)' : 'Grams (g)'}
+                    </label>
+                    <div className="inline-flex rounded-lg bg-white border border-slate-200 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setExpenseUnit('g')}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors ${
+                          expenseUnit === 'g'
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        g
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExpenseUnit('ml')}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors ${
+                          expenseUnit === 'ml'
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        ml
+                      </button>
+                    </div>
+                  </div>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={expenseGrams}
+                      onChange={e => setExpenseGrams(e.target.value)}
+                      placeholder="e.g. 1000"
+                      className="w-full bg-white border border-slate-200 rounded-xl pl-3 pr-9 py-2 text-xs tabular-nums focus:outline-none focus:border-primary"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-400">
+                      {expenseUnit}
+                    </span>
+                  </div>
                 </div>
                 <div className="sm:col-span-2 flex items-end text-[11px] text-slate-500 pb-1.5">
                   {parseFloat(expenseGrams) > 0 && parseFloat(expenseAmount) > 0 ? (
                     <span>
                       Unit cost:{' '}
                       <strong className="text-slate-700 tabular-nums">
-                        ₱{(parseFloat(expenseAmount) / parseFloat(expenseGrams)).toFixed(4)}/g
+                        ₱{(parseFloat(expenseAmount) / parseFloat(expenseGrams)).toFixed(4)}/{expenseUnit}
                       </strong>{' '}
                       — menu items using this ingredient will deduct from this pool.
                     </span>
                   ) : (
                     <span>
-                      Optional: enter grams (g) to track ingredient deductions from menu items.
+                      Optional: enter grams (g) or milliliters (ml) to track ingredient deductions from menu items.
                     </span>
                   )}
                 </div>
@@ -1047,6 +1110,7 @@ const TotalRevenueSummary: React.FC<TotalRevenueSummaryProps> = ({
             <tbody className="divide-y divide-slate-100 text-sm">
               {paginatedExpenses.map(exp => {
                 const hasGramPool = typeof exp.grams === 'number' && exp.grams > 0;
+                const expUnit = exp.unit || 'g';
                 const deductedGrams = typeof exp.deductedGrams === 'number' ? exp.deductedGrams : 0;
                 const remainingGrams =
                   typeof exp.remainingGrams === 'number'
@@ -1067,18 +1131,18 @@ const TotalRevenueSummary: React.FC<TotalRevenueSummaryProps> = ({
                           {exp.ingredientName ? `${exp.ingredientName}: ` : ''}
                           {hasGramPool ? (
                             <>
-                              {formatGrams(exp.grams || 0)} total ·{' '}
+                              {formatGrams(exp.grams || 0, expUnit)} total ·{' '}
                               <span className="text-amber-700 font-medium">
-                                -{formatGrams(deductedGrams)} used
+                                -{formatGrams(deductedGrams, expUnit)} used
                               </span>{' '}
                               ·{' '}
                               <span className="text-emerald-700 font-semibold">
-                                {formatGrams(remainingGrams)} left
+                                {formatGrams(remainingGrams, expUnit)} left
                               </span>
                             </>
                           ) : (
                             <span className="text-amber-700 font-medium">
-                              Deducted {formatGrams(deductedGrams)}
+                              Deducted {formatGrams(deductedGrams, expUnit)}
                             </span>
                           )}
                         </div>

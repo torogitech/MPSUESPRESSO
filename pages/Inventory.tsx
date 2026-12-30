@@ -19,11 +19,9 @@ import {
   Ban,
   RefreshCw,
 } from 'lucide-react';
-import { Product, ProductIngredient, Expense } from '../types';
+import { Product, ProductIngredient, Expense, IngredientUnit } from '../types';
 import { formatCurrency } from '../utils/formatters';
-import { EXPENSE_CATEGORIES, toDateKey } from '../utils/salesHelpers';
 import {
-  AUTO_LOW_REASON_PREFIX,
   ProducibleStockSummary,
   calculateProducibleStockFromExpenses,
   calculateProducibleUnitsFromIngredients,
@@ -49,8 +47,7 @@ interface InventoryProps {
   products: Product[];
   onUpdateProducts: (products: Product[]) => void | Promise<void>;
   expenses?: Expense[];
-  onAddExpense?: (expense: Omit<Expense, 'id' | 'createdAt' | 'recordedBy'>) => Promise<void>;
-  onDeleteExpense?: (expenseId: string) => Promise<void>;
+  onOpenExpensesPage?: (ingredientName?: string) => void;
   onDeductProductIngredients?: (product: Product, unitQty: number) => Promise<void>;
   launchIntent?: InventoryLaunchIntent | null;
   onConsumeLaunchIntent?: () => void;
@@ -78,6 +75,7 @@ const CUSTOM_CATEGORY_VALUE = '__custom__';
 interface IngredientDraftRow {
   name: string;
   grams: string;
+  unit: IngredientUnit;
   costPerGram: string;
 }
 
@@ -85,13 +83,11 @@ const Inventory: React.FC<InventoryProps> = ({
   products,
   onUpdateProducts,
   expenses = [],
-  onAddExpense,
-  onDeleteExpense,
+  onOpenExpensesPage,
   onDeductProductIngredients,
   launchIntent,
   onConsumeLaunchIntent,
 }) => {
-  const todayKey = toDateKey(new Date());
   const [searchTerm, setSearchTerm] = useState('');
   const [stockFilter, setStockFilter] = useState<StockFilter>('All');
   const [sortKey, setSortKey] = useState<SortKey>('name');
@@ -107,18 +103,7 @@ const Inventory: React.FC<InventoryProps> = ({
   const [ingredientRows, setIngredientRows] = useState<IngredientDraftRow[]>([]);
   const [deductInitialStockOnSave, setDeductInitialStockOnSave] = useState(false);
   const [isSavingProduct, setIsSavingProduct] = useState(false);
-  const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
-  const [expenseTitle, setExpenseTitle] = useState('');
-  const [expenseCategory, setExpenseCategory] = useState<Expense['category']>('Ingredients');
-  const [expenseAmount, setExpenseAmount] = useState('');
-  const [expenseIngredientName, setExpenseIngredientName] = useState('');
-  const [expenseGrams, setExpenseGrams] = useState('');
-  const [expenseDate, setExpenseDate] = useState(todayKey);
-  const [expenseNotes, setExpenseNotes] = useState('');
-  const [isSavingExpense, setIsSavingExpense] = useState(false);
-  const [expenseSavedMsg, setExpenseSavedMsg] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const expenseFormScrollRef = useRef<HTMLDivElement>(null);
 
   const [formData, setFormData] = useState<Partial<Product>>({
     name: '',
@@ -136,17 +121,10 @@ const Inventory: React.FC<InventoryProps> = ({
       setCurrentPage(1);
     }
     if (launchIntent.openExpenses) {
-      setExpenseDate(todayKey);
-      if (launchIntent.ingredientName?.trim()) {
-        const name = launchIntent.ingredientName.trim();
-        setExpenseTitle(`${name} Restock`);
-        setExpenseCategory('Ingredients');
-        setExpenseIngredientName(name);
-      }
-      setIsExpenseModalOpen(true);
+      onOpenExpensesPage?.(launchIntent.ingredientName);
     }
     onConsumeLaunchIntent?.();
-  }, [launchIntent, onConsumeLaunchIntent, todayKey]);
+  }, [launchIntent, onConsumeLaunchIntent, onOpenExpensesPage]);
 
   const knownIngredientNames = useMemo(
     () => collectKnownIngredientNames(products, expenses),
@@ -188,6 +166,7 @@ const Inventory: React.FC<InventoryProps> = ({
         return {
           name,
           grams,
+          ...(row.unit === 'ml' ? { unit: 'ml' as const } : {}),
           ...(costPerGram > 0 ? { costPerGram } : {}),
         };
       })
@@ -204,15 +183,20 @@ const Inventory: React.FC<InventoryProps> = ({
     [parsedIngredientDrafts, expenses, formData.stock]
   );
 
-  const totalRecipeGrams = useMemo(
-    () => Math.round(parsedIngredientDrafts.reduce((sum, ing) => sum + ing.grams, 0) * 100) / 100,
-    [parsedIngredientDrafts]
-  );
+  const totalRecipeByUnit = useMemo(() => {
+    let grams = 0;
+    let ml = 0;
+    for (const ing of parsedIngredientDrafts) {
+      if (ing.unit === 'ml') ml += ing.grams;
+      else grams += ing.grams;
+    }
+    return {
+      grams: Math.round(grams * 100) / 100,
+      ml: Math.round(ml * 100) / 100,
+    };
+  }, [parsedIngredientDrafts]);
 
-  const totalExpensesAmount = useMemo(
-    () => expenses.reduce((sum, e) => sum + e.amount, 0),
-    [expenses]
-  );
+  const totalRecipeGrams = totalRecipeByUnit.grams + totalRecipeByUnit.ml;
 
   const availableCategories = useMemo(() => {
     const seen = new Set(DEFAULT_CATEGORIES);
@@ -313,48 +297,6 @@ const Inventory: React.FC<InventoryProps> = ({
     }
   };
 
-  const handleSubmitExpense = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!onAddExpense || isSavingExpense) return;
-    const parsedAmount = parseFloat(expenseAmount);
-    if (!expenseTitle.trim() || Number.isNaN(parsedAmount) || parsedAmount <= 0) return;
-    const parsedGrams =
-      expenseCategory === 'Ingredients'
-        ? Math.round((parseFloat(expenseGrams) || 0) * 100) / 100
-        : 0;
-    const resolvedIngName =
-      expenseCategory === 'Ingredients'
-        ? (expenseIngredientName.trim() || expenseTitle.trim()).slice(0, 80)
-        : '';
-
-    setIsSavingExpense(true);
-    try {
-      await onAddExpense({
-        title: expenseTitle.trim().slice(0, 120),
-        category: expenseCategory,
-        amount: Math.round(parsedAmount * 100) / 100,
-        date: expenseDate || todayKey,
-        ...(expenseNotes.trim() ? { notes: expenseNotes.trim().slice(0, 300) } : {}),
-        ...(parsedGrams > 0
-          ? {
-              ingredientName: resolvedIngName,
-              grams: parsedGrams,
-              remainingGrams: parsedGrams,
-            }
-          : {}),
-      });
-      setExpenseTitle('');
-      setExpenseAmount('');
-      setExpenseIngredientName('');
-      setExpenseGrams('');
-      setExpenseNotes('');
-      setExpenseSavedMsg(true);
-      window.setTimeout(() => setExpenseSavedMsg(false), 3000);
-    } finally {
-      setIsSavingExpense(false);
-    }
-  };
-
   const toggleProductAvailability = (product: Product) => {
     const ingStatus = productIngredientStatusMap.get(product.id);
     const currentlyUnavailable =
@@ -378,39 +320,6 @@ const Inventory: React.FC<InventoryProps> = ({
         };
       })
     );
-  };
-
-  const handleMarkLowIngredientItemsUnavailable = async (productIds?: string[]) => {
-    const targetIds = new Set(productIds);
-    const nextProducts = products.map((p) => {
-      const ingStatus = productIngredientStatusMap.get(p.id);
-      if (!ingStatus) return p;
-      const shouldTarget =
-        targetIds.size > 0
-          ? targetIds.has(p.id)
-          : ingStatus.isOutOfIngredients || ingStatus.isLowIngredients;
-      if (!shouldTarget || p.isAvailable === false) return p;
-      return {
-        ...p,
-        isAvailable: false,
-        unavailableReason:
-          ingStatus.reason || `${AUTO_LOW_REASON_PREFIX} Low or depleted ingredients`,
-      };
-    });
-    await onUpdateProducts(nextProducts);
-  };
-
-  const handlePrefillIngredientRestock = (ingredientName: string) => {
-    setExpenseTitle(`${ingredientName} Restock`);
-    setExpenseCategory('Ingredients');
-    setExpenseIngredientName(ingredientName);
-    setExpenseDate(todayKey);
-    if (!isExpenseModalOpen) {
-      setIsExpenseModalOpen(true);
-    }
-    window.setTimeout(() => {
-      expenseFormScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-    }, 50);
   };
 
   const confirmDelete = () => {
@@ -455,6 +364,7 @@ const Inventory: React.FC<InventoryProps> = ({
       ingredients.map((ing) => ({
         name: ing.name,
         grams: String(ing.grams),
+        unit: ing.unit === 'ml' ? 'ml' : 'g',
         costPerGram: ing.costPerGram ? String(ing.costPerGram) : '',
       }))
     );
@@ -468,7 +378,7 @@ const Inventory: React.FC<InventoryProps> = ({
   };
 
   const handleAddIngredientRow = () => {
-    setIngredientRows((prev) => [...prev, { name: '', grams: '', costPerGram: '' }]);
+    setIngredientRows((prev) => [...prev, { name: '', grams: '', unit: 'g', costPerGram: '' }]);
   };
 
   const handleUpdateIngredientRow = (
@@ -477,7 +387,21 @@ const Inventory: React.FC<InventoryProps> = ({
     value: string
   ) => {
     setIngredientRows((prev) =>
-      prev.map((row, rIdx) => (rIdx === idx ? { ...row, [field]: value } : row))
+      prev.map((row, rIdx) => {
+        if (rIdx !== idx) return row;
+        if (field === 'unit') {
+          return { ...row, unit: value === 'ml' ? 'ml' : 'g' };
+        }
+        if (field === 'name') {
+          const matchedPool = value.trim() ? getIngredientExpenseSummary(expenses, value) : null;
+          return {
+            ...row,
+            name: value,
+            ...(matchedPool ? { unit: matchedPool.unit } : {}),
+          };
+        }
+        return { ...row, [field]: value };
+      })
     );
   };
 
@@ -634,10 +558,7 @@ const Inventory: React.FC<InventoryProps> = ({
           <div className="flex flex-wrap gap-2 w-full lg:w-auto">
             <button
               type="button"
-              onClick={() => {
-                setExpenseDate(todayKey);
-                setIsExpenseModalOpen(true);
-              }}
+              onClick={() => onOpenExpensesPage?.()}
               className="relative flex-1 lg:flex-none flex items-center justify-center space-x-2 bg-slate-900 hover:bg-slate-800 px-5 py-3 rounded-xl transition-all text-white font-bold whitespace-nowrap shrink-0"
             >
               <Receipt className="w-4 h-4" />
@@ -673,7 +594,7 @@ const Inventory: React.FC<InventoryProps> = ({
                   {lowOrOutIngredientAlerts
                     .map(
                       (a) =>
-                        `${a.pool.ingredientName} (${formatGrams(a.pool.totalRemainingGrams)} left${a.status === 'out' ? ' · Out/Unavailable' : ' · Low'})`
+                        `${a.pool.ingredientName} (${formatGrams(a.pool.totalRemainingGrams, a.pool.unit)} left${a.status === 'out' ? ' · Out/Unavailable' : ' · Low'})`
                     )
                     .join(' · ')}
                   . Items with no usable ingredients are marked <strong>Not Available</strong>.
@@ -682,10 +603,7 @@ const Inventory: React.FC<InventoryProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => {
-                setExpenseDate(todayKey);
-                setIsExpenseModalOpen(true);
-              }}
+              onClick={() => onOpenExpensesPage?.(lowOrOutIngredientAlerts[0]?.pool.ingredientName)}
               className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -793,12 +711,12 @@ const Inventory: React.FC<InventoryProps> = ({
                               title={producible?.breakdown
                                 .map((b) =>
                                   b.remainingGrams !== null
-                                    ? `${b.name}: ${formatGrams(b.remainingGrams)} left (${b.possibleUnits} servings @ ${formatGrams(b.requiredGrams)})`
+                                    ? `${b.name}: ${formatGrams(b.remainingGrams, b.unit)} left (${b.possibleUnits} servings @ ${formatGrams(b.requiredGrams, b.unit)})`
                                     : `${b.name}: not in Expenses`
                                 )
                                 .join(' · ')}
                             >
-                              {limitingIngredient.name}: {formatGrams(limitingIngredient.remainingGrams)} left
+                              {limitingIngredient.name}: {formatGrams(limitingIngredient.remainingGrams, limitingIngredient.unit)} left
                             </span>
                           )}
                           {hasTrackedExpenseStock && missingExpenseIngredients.length > 0 && (
@@ -833,7 +751,7 @@ const Inventory: React.FC<InventoryProps> = ({
                               {isOutOfIngredients
                                 ? `No ${ingStatus?.depletedIngredients.map((d) => d.name).join(', ')} left`
                                 : isLowIngredients
-                                  ? `Low: ${ingStatus?.lowIngredients.map((l) => `${l.name} (${formatGrams(l.remainingGrams)})`).join(', ')}`
+                                  ? `Low: ${ingStatus?.lowIngredients.map((l) => `${l.name} (${formatGrams(l.remainingGrams, l.unit)})`).join(', ')}`
                                   : product.unavailableReason}
                             </span>
                           )}
@@ -1125,10 +1043,10 @@ const Inventory: React.FC<InventoryProps> = ({
                     </div>
                     <div>
                       <p className="text-xs font-bold text-slate-900">
-                        Ingredients (Measured in Grams)
+                        Ingredients (Grams or Milliliters)
                       </p>
                       <p className="text-[11px] text-slate-500">
-                        e.g. 18g of Espresso per serving — automatically deducted to Expenses
+                        e.g. 18g Espresso or 150ml Milk per serving — automatically deducted to Expenses
                       </p>
                     </div>
                   </div>
@@ -1162,6 +1080,7 @@ const Inventory: React.FC<InventoryProps> = ({
                           : pool && pool.weightedCostPerGram > 0
                             ? gramsNum * pool.weightedCostPerGram
                             : 0;
+                      const unitLabel = row.unit === 'ml' ? 'ml' : 'g';
 
                       return (
                         <div
@@ -1169,7 +1088,7 @@ const Inventory: React.FC<InventoryProps> = ({
                           className="bg-white border border-slate-200 rounded-xl p-3 space-y-2"
                         >
                           <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                            <div className="sm:col-span-5">
+                            <div className="sm:col-span-4">
                               <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
                                 Ingredient Name
                               </label>
@@ -1181,15 +1100,15 @@ const Inventory: React.FC<InventoryProps> = ({
                                 onChange={(e) =>
                                   handleUpdateIngredientRow(idx, 'name', e.target.value)
                                 }
-                                placeholder="e.g. Espresso"
+                                placeholder="e.g. Espresso or Milk"
                                 className="w-full bg-slate-50 border border-slate-200 rounded-lg py-2 px-3 text-sm text-slate-900 focus:outline-none focus:border-primary"
                               />
                             </div>
-                            <div className="sm:col-span-3">
+                            <div className="sm:col-span-4">
                               <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-                                Grams (g)
+                                Amount ({unitLabel === 'ml' ? 'ml' : 'g'})
                               </label>
-                              <div className="relative">
+                              <div className="flex gap-1.5">
                                 <input
                                   type="number"
                                   min="0.01"
@@ -1198,17 +1117,25 @@ const Inventory: React.FC<InventoryProps> = ({
                                   onChange={(e) =>
                                     handleUpdateIngredientRow(idx, 'grams', e.target.value)
                                   }
-                                  placeholder="18"
-                                  className="w-full bg-slate-50 border border-slate-200 rounded-lg py-2 pl-3 pr-7 text-sm font-mono text-slate-900 focus:outline-none focus:border-primary tabular-nums"
+                                  placeholder={unitLabel === 'ml' ? '150' : '18'}
+                                  className="w-full min-w-0 bg-slate-50 border border-slate-200 rounded-lg py-2 px-2.5 text-sm font-mono text-slate-900 focus:outline-none focus:border-primary tabular-nums"
                                 />
-                                <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                                  g
-                                </span>
+                                <select
+                                  aria-label="Ingredient measurement unit"
+                                  value={row.unit}
+                                  onChange={(e) =>
+                                    handleUpdateIngredientRow(idx, 'unit', e.target.value)
+                                  }
+                                  className="bg-slate-100 border border-slate-200 rounded-lg py-2 px-2 text-xs font-bold text-slate-700 focus:outline-none focus:border-primary shrink-0"
+                                >
+                                  <option value="g">g</option>
+                                  <option value="ml">ml</option>
+                                </select>
                               </div>
                             </div>
                             <div className="sm:col-span-3">
                               <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-                                Cost / g (₱ Opt.)
+                                Cost / {unitLabel} (₱ Opt.)
                               </label>
                               <input
                                 type="number"
@@ -1242,8 +1169,8 @@ const Inventory: React.FC<InventoryProps> = ({
                             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-1 border-t border-slate-100">
                               {pool ? (
                                 <span className="text-emerald-700 font-semibold tabular-nums">
-                                  Expenses Stock: {formatGrams(pool.totalRemainingGrams)} left @{' '}
-                                  {formatCurrency(pool.weightedCostPerGram)}/g
+                                  Expenses Stock: {formatGrams(pool.totalRemainingGrams, pool.unit)} left @{' '}
+                                  {formatCurrency(pool.weightedCostPerGram)}/{pool.unit}
                                 </span>
                               ) : (
                                 <span className="text-slate-500">
@@ -1252,7 +1179,7 @@ const Inventory: React.FC<InventoryProps> = ({
                               )}
                               {servingCost > 0 && (
                                 <span className="font-mono font-bold text-slate-700 tabular-nums">
-                                  {formatGrams(gramsNum)} = {formatCurrency(servingCost)} / serving
+                                  {formatGrams(gramsNum, row.unit)} = {formatCurrency(servingCost)} / serving
                                 </span>
                               )}
                             </div>
@@ -1261,39 +1188,56 @@ const Inventory: React.FC<InventoryProps> = ({
                       );
                     })}
 
-                    <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-emerald-900">
-                          Total per serving: {formatGrams(totalRecipeGrams)}
-                        </span>
-                        <span className="text-[11px] text-emerald-700">
-                          Deducted per order sold
-                        </span>
-                      </div>
+                    {(() => {
+                      const summaryParts = [
+                        totalRecipeByUnit.grams > 0 ? formatGrams(totalRecipeByUnit.grams, 'g') : '',
+                        totalRecipeByUnit.ml > 0 ? formatGrams(totalRecipeByUnit.ml, 'ml') : '',
+                      ].filter(Boolean);
+                      const perServingLabel =
+                        summaryParts.length > 0 ? summaryParts.join(' + ') : '0g';
+                      const stockUnits = Number(formData.stock) || 0;
+                      const initialTotalParts = [
+                        totalRecipeByUnit.grams > 0
+                          ? formatGrams(stockUnits * totalRecipeByUnit.grams, 'g')
+                          : '',
+                        totalRecipeByUnit.ml > 0
+                          ? formatGrams(stockUnits * totalRecipeByUnit.ml, 'ml')
+                          : '',
+                      ].filter(Boolean);
+                      const initialTotalLabel = initialTotalParts.join(' + ');
 
-                      {!editingProduct && (Number(formData.stock) || 0) > 0 && totalRecipeGrams > 0 && (
-                        <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer pt-1 border-t border-emerald-200/70">
-                          <input
-                            type="checkbox"
-                            checked={deductInitialStockOnSave}
-                            onChange={(e) => setDeductInitialStockOnSave(e.target.checked)}
-                            className="mt-0.5 rounded border-slate-300 text-primary focus:ring-primary"
-                          />
-                          <span>
-                            Also deduct initial stock ({Number(formData.stock) || 0} &times;{' '}
-                            {formatGrams(totalRecipeGrams)} ={' '}
-                            <strong>
-                              {formatGrams((Number(formData.stock) || 0) * totalRecipeGrams)}
-                            </strong>
-                            ) to Expenses now
-                          </span>
-                        </label>
-                      )}
-                    </div>
+                      return (
+                        <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-emerald-900">
+                              Total per serving: {perServingLabel}
+                            </span>
+                            <span className="text-[11px] text-emerald-700">
+                              Deducted per order sold
+                            </span>
+                          </div>
+
+                          {!editingProduct && stockUnits > 0 && totalRecipeGrams > 0 && (
+                            <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer pt-1 border-t border-emerald-200/70">
+                              <input
+                                type="checkbox"
+                                checked={deductInitialStockOnSave}
+                                onChange={(e) => setDeductInitialStockOnSave(e.target.checked)}
+                                className="mt-0.5 rounded border-slate-300 text-primary focus:ring-primary"
+                              />
+                              <span>
+                                Also deduct initial stock ({stockUnits} &times; {perServingLabel} ={' '}
+                                <strong>{initialTotalLabel}</strong>) to Expenses now
+                              </span>
+                            </label>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 ) : (
                   <p className="text-xs text-slate-400 italic text-center py-2">
-                    No ingredients added yet. Click &quot;Add Ingredient&quot; to set gram measurements (e.g. 18g Espresso).
+                    No ingredients added yet. Click &quot;Add Ingredient&quot; to set gram or milliliter measurements (e.g. 18g Espresso, 150ml Milk).
                   </p>
                 )}
               </div>
@@ -1343,430 +1287,6 @@ const Inventory: React.FC<InventoryProps> = ({
         </div>
       )}
 
-      {/* Stock & Store Expenses Modal */}
-      {isExpenseModalOpen && (
-        <div
-          onClick={() => !isSavingExpense && setIsExpenseModalOpen(false)}
-          className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[9999] p-4 overflow-y-auto"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="bg-white w-full max-w-2xl max-h-[90vh] rounded-3xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col animate-scale-up my-auto"
-          >
-            <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50 shrink-0">
-              <div>
-                <h2 className="text-xl font-bold text-slate-900">Record &amp; Track Expenses</h2>
-                <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                  {expenses.length} recorded {expenses.length === 1 ? 'entry' : 'entries'} · Total{' '}
-                  {formatCurrency(totalExpensesAmount)}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={isSavingExpense}
-                onClick={() => setIsExpenseModalOpen(false)}
-                aria-label="Close expenses modal"
-                className="text-slate-400 hover:text-slate-900 transition-colors p-1.5 rounded-lg hover:bg-slate-200/60"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div ref={expenseFormScrollRef} className="flex-1 overflow-y-auto custom-scrollbar p-6 space-y-6">
-              {expenseSavedMsg && (
-                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>Expense saved and synced to Sales Analytics &amp; Revenue Summary.</span>
-                </div>
-              )}
-
-              {lowOrOutIngredientAlerts.length > 0 && (
-                <div className="rounded-2xl border border-rose-200 bg-rose-50/75 p-4 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex items-start gap-2.5">
-                      <div className="w-8 h-8 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
-                        <AlertTriangle className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <p className="text-sm font-bold text-rose-950">
-                          Bought Items Low / Empty on Stock — Restock Required
-                        </p>
-                        <p className="text-xs text-rose-900/90 mt-0.5">
-                          These ingredients need to be restocked again. Menu items without enough remaining grams are automatically marked <strong>Not Available</strong> since no ingredients can be used.
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    {lowOrOutIngredientAlerts.map((alert) => {
-                      const isOut = alert.status === 'out';
-                      const unblockedLowItems = alert.affectedProducts.filter(
-                        (ap) => !ap.isMarkedUnavailable
-                      );
-                      return (
-                        <div
-                          key={alert.pool.ingredientName}
-                          className={`rounded-xl border p-3 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
-                            isOut ? 'border-rose-200' : 'border-amber-200'
-                          }`}
-                        >
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-bold text-slate-900">
-                                {alert.pool.ingredientName}
-                              </span>
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                                  isOut
-                                    ? 'bg-rose-600 text-white'
-                                    : 'bg-amber-100 text-amber-800'
-                                }`}
-                              >
-                                {isOut ? 'Empty / Needs Restock' : `Low Stock (${alert.remainingPct}%)`}
-                              </span>
-                            </div>
-                            <p className="text-xs text-slate-600 tabular-nums">
-                              Remaining: <strong>{formatGrams(alert.pool.totalRemainingGrams)}</strong> of{' '}
-                              {formatGrams(alert.pool.totalPurchasedGrams)}
-                              {alert.servingsLeft !== null && (
-                                <span> · ~{alert.servingsLeft} serving{alert.servingsLeft === 1 ? '' : 's'} left</span>
-                              )}
-                            </p>
-                            {alert.affectedProducts.length > 0 && (
-                              <p className="text-[11px] text-slate-500">
-                                Affected menu items:{' '}
-                                {alert.affectedProducts
-                                  .map(
-                                    (ap) =>
-                                      `${ap.name}${ap.isMarkedUnavailable ? ' (Not Available)' : ''}`
-                                  )
-                                  .join(', ')}
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            {unblockedLowItems.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleMarkLowIngredientItemsUnavailable(
-                                    unblockedLowItems.map((u) => u.id)
-                                  )
-                                }
-                                className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition-colors whitespace-nowrap"
-                              >
-                                Mark Items Not Available
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => handlePrefillIngredientRestock(alert.pool.ingredientName)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors whitespace-nowrap"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              <span>Restock</span>
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <form onSubmit={handleSubmitExpense} className="space-y-4 pb-6 border-b border-slate-200">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5">
-                      Expense Description *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      maxLength={120}
-                      value={expenseTitle}
-                      onChange={(e) => setExpenseTitle(e.target.value)}
-                      placeholder="e.g. Fresh pork restock, Cooking gas"
-                      className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm text-slate-900 focus:outline-none focus:border-primary"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5">
-                      Category *
-                    </label>
-                    <select
-                      value={expenseCategory}
-                      onChange={(e) => setExpenseCategory(e.target.value as Expense['category'])}
-                      className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm text-slate-900 focus:outline-none focus:border-primary"
-                    >
-                      {EXPENSE_CATEGORIES.map((cat) => (
-                        <option key={cat} value={cat}>
-                          {cat}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div>
-                    <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5">
-                      Amount (₱) *
-                    </label>
-                    <input
-                      type="number"
-                      min="0.01"
-                      step="0.01"
-                      required
-                      value={expenseAmount}
-                      onChange={(e) => setExpenseAmount(e.target.value)}
-                      placeholder="0.00"
-                      className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm font-mono text-slate-900 focus:outline-none focus:border-primary tabular-nums"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5">
-                      Date *
-                    </label>
-                    <input
-                      type="date"
-                      required
-                      value={expenseDate}
-                      onChange={(e) => setExpenseDate(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm text-slate-900 focus:outline-none focus:border-primary"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5">
-                      Notes (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={300}
-                      value={expenseNotes}
-                      onChange={(e) => setExpenseNotes(e.target.value)}
-                      placeholder="Supplier or receipt no."
-                      className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm text-slate-900 focus:outline-none focus:border-primary"
-                    />
-                  </div>
-                </div>
-
-                {expenseCategory === 'Ingredients' && (
-                  <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[10px] font-bold text-emerald-900 uppercase tracking-wider mb-1">
-                        Ingredient Name (for Gram Deduction)
-                      </label>
-                      <input
-                        type="text"
-                        maxLength={80}
-                        value={expenseIngredientName}
-                        onChange={(e) => setExpenseIngredientName(e.target.value)}
-                        placeholder={expenseTitle.trim() || 'e.g. Espresso'}
-                        className="w-full bg-white border border-emerald-200 rounded-xl py-2 px-3 text-sm text-slate-900 focus:outline-none focus:border-primary"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-emerald-900 uppercase tracking-wider mb-1">
-                        Quantity in Grams (g) — Optional
-                      </label>
-                      <div className="relative">
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={expenseGrams}
-                          onChange={(e) => setExpenseGrams(e.target.value)}
-                          placeholder="e.g. 1000"
-                          className="w-full bg-white border border-emerald-200 rounded-xl py-2 pl-3 pr-8 text-sm font-mono text-slate-900 focus:outline-none focus:border-primary tabular-nums"
-                        />
-                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                          g
-                        </span>
-                      </div>
-                      {(parseFloat(expenseAmount) || 0) > 0 && (parseFloat(expenseGrams) || 0) > 0 && (
-                        <p className="text-[11px] font-semibold text-emerald-700 mt-1 tabular-nums">
-                          Unit cost: {formatCurrency((parseFloat(expenseAmount) || 0) / (parseFloat(expenseGrams) || 1))} / g
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex justify-end pt-1">
-                  <button
-                    type="submit"
-                    disabled={
-                      isSavingExpense || !onAddExpense || !expenseTitle.trim() || (parseFloat(expenseAmount) || 0) <= 0
-                    }
-                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-primary hover:bg-primary-hover disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>{isSavingExpense ? 'Saving...' : 'Add Expense'}</span>
-                  </button>
-                </div>
-              </form>
-
-              {ingredientPoolAlerts.length > 0 && (
-                <div>
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2.5">
-                    Ingredient Gram Balances (Deducted by Menu Recipes)
-                  </h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {ingredientPoolAlerts.map((alert) => {
-                      const { pool, status } = alert;
-                      const cardStyle =
-                        status === 'out'
-                          ? 'border-rose-300 bg-rose-50/60'
-                          : status === 'low'
-                            ? 'border-amber-300 bg-amber-50/60'
-                            : 'border-emerald-200/80 bg-emerald-50/40';
-                      const remTextStyle =
-                        status === 'out'
-                          ? 'text-rose-700'
-                          : status === 'low'
-                            ? 'text-amber-700'
-                            : 'text-emerald-700';
-
-                      return (
-                        <div
-                          key={pool.ingredientName}
-                          className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${cardStyle}`}
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <p className="text-sm font-bold text-slate-900 truncate">
-                                {pool.ingredientName}
-                              </p>
-                              {status !== 'healthy' && (
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
-                                    status === 'out'
-                                      ? 'bg-rose-600 text-white'
-                                      : 'bg-amber-500 text-white'
-                                  }`}
-                                >
-                                  {status === 'out' ? 'Needs Restock' : 'Low Stock'}
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] text-slate-600 tabular-nums mt-0.5">
-                              {formatGrams(pool.totalPurchasedGrams)} bought · -{formatGrams(pool.totalDeductedGrams)} used
-                            </p>
-                          </div>
-                          <div className="text-right shrink-0">
-                            <p className={`text-sm font-black tabular-nums ${remTextStyle}`}>
-                              {formatGrams(pool.totalRemainingGrams)} left
-                            </p>
-                            {status !== 'healthy' ? (
-                              <button
-                                type="button"
-                                onClick={() => handlePrefillIngredientRestock(pool.ingredientName)}
-                                className="text-[11px] font-bold text-slate-800 hover:text-primary underline mt-0.5"
-                              >
-                                Restock now
-                              </button>
-                            ) : (
-                              <p className="text-[11px] text-slate-500 tabular-nums">
-                                {formatCurrency(pool.remainingValue)} value
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
-                  Recent Expenses ({expenses.length})
-                </h3>
-                {expenses.length > 0 ? (
-                  <div className="border border-slate-200 rounded-2xl overflow-hidden">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-500">
-                        <tr>
-                          <th className="py-2.5 px-4">Date</th>
-                          <th className="py-2.5 px-3">Description</th>
-                          <th className="py-2.5 px-3">Category</th>
-                          <th className="py-2.5 px-4 text-right">Amount</th>
-                          {onDeleteExpense && <th className="py-2.5 px-4 text-right">Action</th>}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {expenses.slice(0, 15).map((exp) => {
-                          const hasGrams = exp.grams !== undefined && exp.grams > 0;
-                          const remGrams =
-                            exp.remainingGrams !== undefined
-                              ? exp.remainingGrams
-                              : hasGrams
-                                ? Math.max(0, (exp.grams || 0) - (exp.deductedGrams || 0))
-                                : 0;
-                          return (
-                            <tr key={exp.id} className="hover:bg-slate-50/70">
-                              <td className="py-2.5 px-4 text-xs font-mono text-slate-600 whitespace-nowrap tabular-nums">
-                                {exp.date}
-                              </td>
-                              <td className="py-2.5 px-3">
-                                <p className="font-semibold text-slate-900">{exp.title}</p>
-                                {hasGrams && (
-                                  <p className="text-[11px] font-medium text-emerald-700 tabular-nums mt-0.5">
-                                    {exp.sourceOrderId
-                                      ? `Deducted ${formatGrams(exp.deductedGrams || exp.grams || 0)}`
-                                      : `${formatGrams(exp.grams || 0)} · -${formatGrams(exp.deductedGrams || 0)} used · ${formatGrams(remGrams)} left`}
-                                  </p>
-                                )}
-                                {exp.notes && <p className="text-xs text-slate-500 truncate max-w-[200px]">{exp.notes}</p>}
-                              </td>
-                              <td className="py-2.5 px-3 text-xs text-slate-600 whitespace-nowrap">{exp.category}</td>
-                              <td className="py-2.5 px-4 text-right font-mono font-bold text-amber-700 tabular-nums whitespace-nowrap">
-                                {formatCurrency(exp.amount)}
-                              </td>
-                            {onDeleteExpense && (
-                              <td className="py-2.5 px-4 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => onDeleteExpense(exp.id)}
-                                  aria-label={`Delete expense ${exp.title}`}
-                                  className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </td>
-                            )}
-                          </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <div className="py-8 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-2xl">
-                    No expenses recorded yet. Enter your first purchase or operating expense above.
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="p-4 px-6 bg-slate-50 border-t border-slate-200 flex justify-end shrink-0">
-              <button
-                type="button"
-                onClick={() => setIsExpenseModalOpen(false)}
-                className="px-5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs transition-colors"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </Fragment>
   );
 };

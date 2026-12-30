@@ -341,6 +341,7 @@ export const exportDatabaseBackupExcel = (payload: DatabaseBackupPayload): void 
       'recordedBy',
       'createdAt',
       'ingredientName',
+      'unit',
       'grams',
       'remainingGrams',
       'deductedGrams',
@@ -356,12 +357,13 @@ export const exportDatabaseBackupExcel = (payload: DatabaseBackupPayload): void 
       e.recordedBy || '',
       e.createdAt,
       e.ingredientName || '',
+      e.unit || (e.grams !== undefined && e.grams > 0 ? 'g' : ''),
       e.grams ?? '',
       e.remainingGrams ?? '',
       e.deductedGrams ?? '',
       e.sourceOrderId || '',
     ]),
-    [24, 30, 16, 12, 14, 36, 18, 16, 20, 12, 14, 14, 22]
+    [24, 30, 16, 12, 14, 36, 18, 16, 20, 10, 12, 14, 14, 22]
   );
 
   appendAoaSheet(
@@ -565,13 +567,14 @@ export const downloadDatabaseExcelTemplate = (): void => {
       'recordedBy',
       'createdAt',
       'ingredientName',
+      'unit',
       'grams',
       'remainingGrams',
       'deductedGrams',
       'sourceOrderId',
     ],
     [],
-    [24, 30, 16, 12, 14, 36, 18, 16, 20, 12, 14, 14, 22]
+    [24, 30, 16, 12, 14, 36, 18, 16, 20, 10, 12, 14, 14, 22]
   );
 
   appendAoaSheet(
@@ -751,6 +754,7 @@ export const parseUploadedDatabaseFile = async (file: File): Promise<ParsedDatab
           .map((ing) => ({
             name: ing.name.trim().slice(0, 80),
             grams: Math.round(ing.grams * 100) / 100,
+            ...(ing.unit === 'ml' ? { unit: 'ml' as const } : {}),
             ...(typeof ing.costPerGram === 'number' &&
             Number.isFinite(ing.costPerGram) &&
             ing.costPerGram >= 0
@@ -892,14 +896,16 @@ export const parseUploadedDatabaseFile = async (file: File): Promise<ParsedDatab
     const recordedBy = getString(row, 'recordedby');
 
     const ingredientName = getString(row, 'ingredientname');
-    const gramsRaw = getField(row, 'grams');
+    const rawUnit = getString(row, 'unit').toLowerCase();
+    const unit = rawUnit === 'ml' ? ('ml' as const) : undefined;
+    const gramsRaw = getField(row, 'grams', 'quantity');
     const remainingGramsRaw = getField(row, 'remaininggrams');
     const deductedGramsRaw = getField(row, 'deductedgrams');
     const sourceOrderId = getString(row, 'sourceorderid');
 
     const grams =
       gramsRaw !== undefined && String(gramsRaw).trim() !== ''
-        ? Math.max(0, getNumber(row, 0, 'grams'))
+        ? Math.max(0, getNumber(row, 0, 'grams', 'quantity'))
         : undefined;
     const remainingGrams =
       remainingGramsRaw !== undefined && String(remainingGramsRaw).trim() !== ''
@@ -919,6 +925,7 @@ export const parseUploadedDatabaseFile = async (file: File): Promise<ParsedDatab
       ...(notes ? { notes } : {}),
       ...(recordedBy ? { recordedBy } : {}),
       ...(ingredientName ? { ingredientName } : {}),
+      ...(unit ? { unit } : {}),
       ...(grams !== undefined ? { grams } : {}),
       ...(remainingGrams !== undefined ? { remainingGrams } : {}),
       ...(deductedGrams !== undefined ? { deductedGrams } : {}),

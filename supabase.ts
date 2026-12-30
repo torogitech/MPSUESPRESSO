@@ -312,6 +312,7 @@ export const mapExpenseFromDb = (row: Record<string, any>): Expense => {
   const extracted = extractTaggedJsonBlock<{
     ingredientName?: string;
     grams?: number;
+    unit?: 'g' | 'ml';
     remainingGrams?: number;
     deductedGrams?: number;
     sourceOrderId?: string;
@@ -324,6 +325,8 @@ export const mapExpenseFromDb = (row: Record<string, any>): Expense => {
       : meta.ingredientName;
   const grams =
     row.grams !== undefined && row.grams !== null ? Number(row.grams) : meta.grams;
+  const rawUnit = row.unit !== undefined && row.unit !== null ? String(row.unit) : meta.unit;
+  const unit: Expense['unit'] = rawUnit === 'ml' ? 'ml' : rawUnit === 'g' ? 'g' : undefined;
   const remainingGrams =
     row.remaining_grams !== undefined && row.remaining_grams !== null
       ? Number(row.remaining_grams)
@@ -350,6 +353,7 @@ export const mapExpenseFromDb = (row: Record<string, any>): Expense => {
     createdAt: Number(row.created_at) || Date.now(),
     ...(ingredientName ? { ingredientName } : {}),
     ...(grams !== undefined && Number.isFinite(grams) && grams > 0 ? { grams } : {}),
+    ...(unit ? { unit } : {}),
     ...(remainingGrams !== undefined && Number.isFinite(remainingGrams)
       ? { remainingGrams }
       : {}),
@@ -372,6 +376,7 @@ export const mapExpenseToDb = (
   const meta: Record<string, unknown> = {};
   if (expense.ingredientName) meta.ingredientName = expense.ingredientName;
   if (expense.grams !== undefined && expense.grams > 0) meta.grams = expense.grams;
+  if (expense.unit === 'ml') meta.unit = 'ml';
   if (expense.remainingGrams !== undefined) meta.remainingGrams = expense.remainingGrams;
   if (expense.deductedGrams !== undefined && expense.deductedGrams > 0) {
     meta.deductedGrams = expense.deductedGrams;
@@ -391,7 +396,15 @@ export const mapExpenseToDb = (
   };
 
   if (includeNativeIngredientColumns) {
-    payload.notes = cleanNotes || null;
+    const unitTag =
+      expense.unit === 'ml'
+        ? `${EXPENSE_META_TAG_PREFIX}${JSON.stringify({ unit: 'ml' })}${TAG_END}`
+        : '';
+    payload.notes = unitTag
+      ? cleanNotes
+        ? `${cleanNotes}\n${unitTag}`
+        : unitTag
+      : cleanNotes || null;
     payload.ingredient_name = expense.ingredientName ?? null;
     payload.grams = expense.grams ?? null;
     payload.remaining_grams = expense.remainingGrams ?? null;

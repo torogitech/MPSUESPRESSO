@@ -1,4 +1,4 @@
-import { Expense, Product, ProductIngredient } from '../types';
+import { Expense, IngredientUnit, Product, ProductIngredient } from '../types';
 import { toDateKey } from './salesHelpers';
 
 export const PRODUCT_ING_TAG_PREFIX = '[[MPSU_ING:';
@@ -13,6 +13,7 @@ export const sanitizeIngredientsList = (raw: unknown): ProductIngredient[] => {
     const item = entry as Record<string, unknown>;
     const name = String(item.name || '').trim().slice(0, 80);
     const grams = Math.round((Number(item.grams) || 0) * 100) / 100;
+    const unit: IngredientUnit | undefined = item.unit === 'ml' ? 'ml' : undefined;
     const rawCost = Number(item.costPerGram);
     const costPerGram =
       Number.isFinite(rawCost) && rawCost > 0 ? Math.round(rawCost * 10000) / 10000 : undefined;
@@ -20,6 +21,7 @@ export const sanitizeIngredientsList = (raw: unknown): ProductIngredient[] => {
       list.push({
         name,
         grams,
+        ...(unit ? { unit } : {}),
         ...(costPerGram !== undefined ? { costPerGram } : {}),
       });
     }
@@ -173,9 +175,9 @@ export const normalizeIngredientKey = (value: string): string =>
     .toLowerCase()
     .replace(/\s+/g, ' ');
 
-export const formatGrams = (grams: number): string => {
+export const formatGrams = (grams: number, unit: IngredientUnit = 'g'): string => {
   const rounded = Math.round((Number(grams) || 0) * 100) / 100;
-  return `${rounded.toLocaleString(undefined, { maximumFractionDigits: 2 })}g`;
+  return `${rounded.toLocaleString(undefined, { maximumFractionDigits: 2 })}${unit === 'ml' ? 'ml' : 'g'}`;
 };
 
 export const doesExpenseMatchIngredient = (expense: Expense, ingredientName: string): boolean => {
@@ -201,6 +203,7 @@ export const doesExpenseMatchIngredient = (expense: Expense, ingredientName: str
 
 export interface IngredientExpensePoolSummary {
   ingredientName: string;
+  unit: IngredientUnit;
   totalPurchasedGrams: number;
   totalDeductedGrams: number;
   totalRemainingGrams: number;
@@ -223,6 +226,12 @@ export const getIngredientExpenseSummary = (
   let totalRemainingGrams = 0;
   let totalCost = 0;
   let remainingValue = 0;
+
+  const sortedNewest = [...matching].sort((a, b) => b.createdAt - a.createdAt);
+  const newestUnit = sortedNewest[0]?.unit;
+  const hasAnyMl = matching.some((exp) => exp.unit === 'ml');
+  const unit: IngredientUnit =
+    newestUnit === 'ml' || (newestUnit === undefined && hasAnyMl) ? 'ml' : 'g';
 
   for (const exp of matching) {
     const purchased = Math.max(0, Number(exp.grams) || 0);
@@ -247,6 +256,7 @@ export const getIngredientExpenseSummary = (
 
   return {
     ingredientName,
+    unit,
     totalPurchasedGrams: Math.round(totalPurchasedGrams * 100) / 100,
     totalDeductedGrams: Math.round(totalDeductedGrams * 100) / 100,
     totalRemainingGrams: Math.round(totalRemainingGrams * 100) / 100,
@@ -254,6 +264,28 @@ export const getIngredientExpenseSummary = (
     remainingValue: Math.round(remainingValue * 100) / 100,
     batchCount: matching.length,
   };
+};
+
+export const getIngredientPreferredUnit = (
+  ingredientName: string,
+  expenses: Expense[],
+  products: Product[] = []
+): IngredientUnit => {
+  const target = normalizeIngredientKey(ingredientName);
+  if (!target) return 'g';
+
+  const pool = getIngredientExpenseSummary(expenses, ingredientName);
+  if (pool) return pool.unit;
+
+  for (const prod of products) {
+    for (const ing of prod.ingredients || []) {
+      if (normalizeIngredientKey(ing.name) === target && ing.unit === 'ml') {
+        return 'ml';
+      }
+    }
+  }
+
+  return 'g';
 };
 
 export const getAllTrackedIngredientPools = (expenses: Expense[]): IngredientExpensePoolSummary[] => {
@@ -305,6 +337,7 @@ export const collectKnownIngredientNames = (
 export interface IngredientDeltaInput {
   name: string;
   gramsDelta: number;
+  unit?: IngredientUnit;
   costPerGram?: number;
 }
 
@@ -343,16 +376,21 @@ export const buildIngredientExpenseDeductionPlan = (params: {
   let totalGramsRestored = 0;
 
   // Aggregate by normalized ingredient name
-  const aggregated = new Map<string, { name: string; gramsDelta: number; costPerGram: number }>();
+  const aggregated = new Map<
+    string,
+    { name: string; gramsDelta: number; costPerGram: number; unit: IngredientUnit }
+  >();
   for (const item of deltas) {
     const cleanName = item.name.trim();
     const key = normalizeIngredientKey(cleanName);
     const gramsDelta = Math.round((Number(item.gramsDelta) || 0) * 100) / 100;
+    const itemUnit: IngredientUnit = item.unit === 'ml' ? 'ml' : 'g';
     if (!key || gramsDelta === 0) continue;
 
     const existing = aggregated.get(key);
     if (existing) {
       existing.gramsDelta = Math.round((existing.gramsDelta + gramsDelta) * 100) / 100;
+      if (itemUnit === 'ml') existing.unit = 'ml';
       if (!existing.costPerGram && item.costPerGram && item.costPerGram > 0) {
         existing.costPerGram = item.costPerGram;
       }
@@ -361,6 +399,7 @@ export const buildIngredientExpenseDeductionPlan = (params: {
         name: cleanName,
         gramsDelta,
         costPerGram: Math.max(0, Number(item.costPerGram) || 0),
+        unit: itemUnit,
       });
     }
   }
@@ -371,7 +410,7 @@ export const buildIngredientExpenseDeductionPlan = (params: {
     if (entry.gramsDelta > 0) {
       let remainingToDeduct = entry.gramsDelta;
 
-      // FIFO across matching gram-tracked Ingredients expense batches
+      // FIFO across matching gram/ml-tracked Ingredients expense batches
       const matchingBatches = workingExpenses
         .filter(
           (exp) =>
@@ -380,6 +419,9 @@ export const buildIngredientExpenseDeductionPlan = (params: {
             doesExpenseMatchIngredient(exp, entry.name)
         )
         .sort((a, b) => a.createdAt - b.createdAt);
+
+      const resolvedUnit: IngredientUnit =
+        entry.unit === 'ml' || matchingBatches.some((b) => b.unit === 'ml') ? 'ml' : 'g';
 
       for (const batch of matchingBatches) {
         if (remainingToDeduct <= 0) break;
@@ -405,14 +447,14 @@ export const buildIngredientExpenseDeductionPlan = (params: {
         totalGramsDeducted = Math.round((totalGramsDeducted + take) * 100) / 100;
       }
 
-      // Track any uncovered grams on the newest matching batch OR auto-create an Ingredient Expense if costPerGram > 0
+      // Track any uncovered quantity on the newest matching batch OR auto-create an Ingredient Expense if costPerGram > 0
       if (remainingToDeduct > 0) {
         if (entry.costPerGram > 0) {
           const autoAmount = Math.round(remainingToDeduct * entry.costPerGram * 100) / 100;
           if (autoAmount > 0) {
             createdExpenses.push({
               id: `EXP-ING-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              title: `${entry.name} (${formatGrams(remainingToDeduct)})`,
+              title: `${entry.name} (${formatGrams(remainingToDeduct, resolvedUnit)})`,
               category: 'Ingredients',
               amount: autoAmount,
               date: dateKey,
@@ -422,6 +464,7 @@ export const buildIngredientExpenseDeductionPlan = (params: {
               recordedBy,
               createdAt: Date.now() + createdExpenses.length,
               ingredientName: entry.name,
+              ...(resolvedUnit === 'ml' ? { unit: 'ml' as const } : {}),
               grams: remainingToDeduct,
               deductedGrams: remainingToDeduct,
               remainingGrams: 0,
@@ -443,9 +486,9 @@ export const buildIngredientExpenseDeductionPlan = (params: {
         }
       }
 
-      summaryParts.push(`-${formatGrams(entry.gramsDelta)} ${entry.name}`);
+      summaryParts.push(`-${formatGrams(entry.gramsDelta, resolvedUnit)} ${entry.name}`);
     } else {
-      // Restoring grams (e.g., cancelled order or decreased quantity)
+      // Restoring quantity (e.g., cancelled order or decreased quantity)
       let remainingToRestore = Math.abs(entry.gramsDelta);
 
       if (sourceOrderId) {
@@ -466,16 +509,19 @@ export const buildIngredientExpenseDeductionPlan = (params: {
         }
       }
 
-      if (remainingToRestore > 0) {
-        const matchingBatches = workingExpenses
-          .filter(
-            (exp) =>
-              exp.grams !== undefined &&
-              exp.grams > 0 &&
-              doesExpenseMatchIngredient(exp, entry.name)
-          )
-          .sort((a, b) => b.createdAt - a.createdAt);
+      const matchingBatches = workingExpenses
+        .filter(
+          (exp) =>
+            exp.grams !== undefined &&
+            exp.grams > 0 &&
+            doesExpenseMatchIngredient(exp, entry.name)
+        )
+        .sort((a, b) => b.createdAt - a.createdAt);
 
+      const resolvedUnit: IngredientUnit =
+        entry.unit === 'ml' || matchingBatches.some((b) => b.unit === 'ml') ? 'ml' : 'g';
+
+      if (remainingToRestore > 0) {
         for (const batch of matchingBatches) {
           if (remainingToRestore <= 0) break;
           const purchased = Math.max(0, Number(batch.grams) || 0);
@@ -501,7 +547,7 @@ export const buildIngredientExpenseDeductionPlan = (params: {
         }
       }
 
-      summaryParts.push(`+${formatGrams(Math.abs(entry.gramsDelta))} ${entry.name}`);
+      summaryParts.push(`+${formatGrams(Math.abs(entry.gramsDelta), resolvedUnit)} ${entry.name}`);
     }
   }
 
@@ -525,6 +571,7 @@ export const calculateOrderIngredientsForProduct = (
     .map((ing) => ({
       name: ing.name.trim(),
       gramsDelta: Math.round(ing.grams * qtyDelta * 100) / 100,
+      ...(ing.unit === 'ml' ? { unit: 'ml' as const } : {}),
       costPerGram: ing.costPerGram,
     }));
 };
@@ -533,7 +580,7 @@ export const summarizeProductIngredients = (ingredients?: ProductIngredient[]): 
   if (!ingredients || ingredients.length === 0) return '';
   return ingredients
     .filter((ing) => ing.name.trim() && ing.grams > 0)
-    .map((ing) => `${formatGrams(ing.grams)} ${ing.name.trim()}`)
+    .map((ing) => `${formatGrams(ing.grams, ing.unit === 'ml' ? 'ml' : 'g')} ${ing.name.trim()}`)
     .join(' · ');
 };
 
@@ -633,8 +680,18 @@ export const getAllIngredientPoolAlerts = (
 export interface ProductIngredientAvailabilityStatus {
   isOutOfIngredients: boolean;
   isLowIngredients: boolean;
-  depletedIngredients: Array<{ name: string; remainingGrams: number; requiredGrams: number }>;
-  lowIngredients: Array<{ name: string; remainingGrams: number; requiredGrams: number }>;
+  depletedIngredients: Array<{
+    name: string;
+    remainingGrams: number;
+    requiredGrams: number;
+    unit: IngredientUnit;
+  }>;
+  lowIngredients: Array<{
+    name: string;
+    remainingGrams: number;
+    requiredGrams: number;
+    unit: IngredientUnit;
+  }>;
   reason: string;
 }
 
@@ -642,14 +699,15 @@ export const getProductIngredientStatus = (
   product: Product,
   expenses: Expense[]
 ): ProductIngredientAvailabilityStatus => {
-  const depletedIngredients: Array<{ name: string; remainingGrams: number; requiredGrams: number }> = [];
-  const lowIngredients: Array<{ name: string; remainingGrams: number; requiredGrams: number }> = [];
+  const depletedIngredients: ProductIngredientAvailabilityStatus['depletedIngredients'] = [];
+  const lowIngredients: ProductIngredientAvailabilityStatus['lowIngredients'] = [];
 
   for (const ing of product.ingredients || []) {
     if (!ing.name.trim() || ing.grams <= 0) continue;
     const pool = getIngredientExpenseSummary(expenses, ing.name);
     if (!pool) continue;
 
+    const unit: IngredientUnit = ing.unit === 'ml' || pool.unit === 'ml' ? 'ml' : 'g';
     const req = Math.round(ing.grams * 100) / 100;
     const rem = pool.totalRemainingGrams;
     const lowThreshold = Math.round(
@@ -658,20 +716,30 @@ export const getProductIngredientStatus = (
     ) / 100;
 
     if (rem <= 0 || rem < req) {
-      depletedIngredients.push({ name: ing.name.trim(), remainingGrams: rem, requiredGrams: req });
+      depletedIngredients.push({
+        name: ing.name.trim(),
+        remainingGrams: rem,
+        requiredGrams: req,
+        unit,
+      });
     } else if (rem <= lowThreshold) {
-      lowIngredients.push({ name: ing.name.trim(), remainingGrams: rem, requiredGrams: req });
+      lowIngredients.push({
+        name: ing.name.trim(),
+        remainingGrams: rem,
+        requiredGrams: req,
+        unit,
+      });
     }
   }
 
   let reason = '';
   if (depletedIngredients.length > 0) {
     reason = `${AUTO_OUT_REASON_PREFIX} ${depletedIngredients
-      .map((d) => `${d.name} (${formatGrams(d.remainingGrams)} left)`)
+      .map((d) => `${d.name} (${formatGrams(d.remainingGrams, d.unit)} left)`)
       .join(', ')}`;
   } else if (lowIngredients.length > 0) {
     reason = `${AUTO_LOW_REASON_PREFIX} ${lowIngredients
-      .map((l) => `${l.name} (${formatGrams(l.remainingGrams)} left)`)
+      .map((l) => `${l.name} (${formatGrams(l.remainingGrams, l.unit)} left)`)
       .join(', ')}`;
   }
 
@@ -693,6 +761,7 @@ export interface ProducibleStockSummary {
     remainingGrams: number;
     requiredGrams: number;
     possibleUnits: number;
+    unit: IngredientUnit;
   } | null;
   missingExpenseIngredients: string[];
   breakdown: Array<{
@@ -700,6 +769,7 @@ export interface ProducibleStockSummary {
     requiredGrams: number;
     remainingGrams: number | null;
     possibleUnits: number | null;
+    unit: IngredientUnit;
   }>;
 }
 
@@ -733,6 +803,7 @@ export const calculateProducibleUnitsFromIngredients = (
     const cleanName = ing.name.trim();
     const requiredGrams = Math.round(ing.grams * 100) / 100;
     const pool = getIngredientExpenseSummary(expenses, cleanName);
+    const resolvedUnit: IngredientUnit = ing.unit === 'ml' || pool?.unit === 'ml' ? 'ml' : 'g';
 
     if (!pool) {
       missingExpenseIngredients.push(cleanName);
@@ -741,6 +812,7 @@ export const calculateProducibleUnitsFromIngredients = (
         requiredGrams,
         remainingGrams: null,
         possibleUnits: null,
+        unit: resolvedUnit,
       });
       continue;
     }
@@ -754,6 +826,7 @@ export const calculateProducibleUnitsFromIngredients = (
       requiredGrams,
       remainingGrams,
       possibleUnits,
+      unit: resolvedUnit,
     });
 
     if (
@@ -768,6 +841,7 @@ export const calculateProducibleUnitsFromIngredients = (
         remainingGrams,
         requiredGrams,
         possibleUnits,
+        unit: resolvedUnit,
       };
     }
   }
